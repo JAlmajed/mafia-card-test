@@ -2,7 +2,7 @@ import { makeDb } from "./db.js";
 import { ROLES, ROLE_ORDER, newCode, newKey, totalRoles, assignRoles, roundKey, aliveSlugs, nameOf, resolveNight, tallyDay } from "./logic.js";
 
 const app = document.getElementById("app");
-let db, unsub = null, current = null, actions = {};
+let db, unsub = null, current = null, actions = {}, showSpoilers = false;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const base = () => location.origin + location.pathname;
@@ -112,11 +112,16 @@ function renderHost(code, g) {
     controls = `<h2>🏆 ${winText(g.winner)}</h2><button data-act="restart">Play again (back to lobby)</button>`;
   }
   const hostLog = Object.entries(g.hostLog || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const hostPid = getPid(code);
+  const playing = !!(hostPid && seats[hostPid]);
+  const reveal = !playing || showSpoilers; // a playing host doesn't see other roles unless they ask
 
   app.innerHTML = `
     ${banner()}
     <h1>Host · <span class="code">${esc(code)}</span></h1>
+    ${playing ? playerCards(code, hostPid, g) : ""}
     <div class="card">${controls}</div>
+    ${playing ? `<div class="card"><button data-act="spoilers">${showSpoilers ? "Hide" : "Show"} host details (spoilers!)</button></div>` : ""}
     <div class="card">
       <h2>Players</h2>
       ${Object.keys(seats).map((s) => {
@@ -124,12 +129,12 @@ function renderHost(code, g) {
         const link = `${base()}#/play/${code}/${s}`;
         const done = g.phase === "night" && ROLES[st.role].action && acts[s];
         return `<div class="seat ${st.alive ? "" : "dead"}">
-          <div><b>${ROLES[st.role].emoji} ${esc(nameOf(seats, s))}</b> <span class="muted">${ROLES[st.role].label}${st.alive ? "" : " · dead"}${done ? " · ✅ done" : ""}</span></div>
+          <div><b>${reveal ? ROLES[st.role].emoji + " " : ""}${esc(nameOf(seats, s))}</b> <span class="muted">${reveal ? ROLES[st.role].label : ""}${st.alive ? "" : " · dead"}${reveal && done ? " · ✅ done" : ""}</span></div>
           <div class="btns"><button data-act="copy" data-link="${esc(link)}">Copy their link</button></div>
         </div>`;
       }).join("")}
     </div>
-    ${hostLog.length ? `<div class="card"><h2>Host eyes only</h2>${hostLog.map(([, l]) => `<p class="log"><b>${esc(l.title)}</b><br>${l.lines.map(esc).join("<br>")}</p>`).join("")}</div>` : ""}
+    ${hostLog.length && reveal ? `<div class="card"><h2>Host eyes only</h2>${hostLog.map(([, l]) => `<p class="log"><b>${esc(l.title)}</b><br>${l.lines.map(esc).join("<br>")}</p>`).join("")}</div>` : ""}
     ${logHtml(g)}`;
 }
 
@@ -139,6 +144,8 @@ function renderHostLobby(code, g) {
   const players = lobbyPlayers(g);
   const joinLink = `${base()}#/join/${code}`;
   const match = players.length === total && total >= 3;
+  const hostPid = getPid(code);
+  const hostJoined = !!(hostPid && g.lobby && g.lobby[hostPid]);
   app.innerHTML = `
     ${banner()}
     <h1>Lobby · <span class="code">${esc(code)}</span></h1>
@@ -153,6 +160,15 @@ function renderHostLobby(code, g) {
     <div class="card">
       <h2>Joined (${players.length})</h2>
       ${players.length ? players.map((p) => `<div class="row"><span>${esc(p.name)}</span><button data-act="kick" data-pid="${p.pid}">Remove</button></div>`).join("") : `<p class="muted">Waiting for players…</p>`}
+    </div>
+    <div class="card">
+      <h2>Do you want to play too?</h2>
+      ${hostJoined
+        ? `<p class="muted">You are in the lobby as <b>${esc(g.lobby[hostPid].name)}</b> and will get a character like everyone else.</p>
+           <button data-act="hostLeave">Don't play, just host</button>`
+        : `<input id="hnm" type="text" placeholder="Your player name" maxlength="20" />
+           <p id="herr" class="muted"></p>
+           <button data-act="hostJoin">Join as a player</button>`}
     </div>
     <div class="card">
       <h2>Characters (${total})</h2>
@@ -172,6 +188,7 @@ actions.dec = async (el) => {
   const r = el.dataset.role;
   await db.set(`games/${current.code}/counts/${r}`, Math.max(0, ((current.counts || {})[r] || 0) - 1));
 };
+actions.spoilers = () => { showSpoilers = !showSpoilers; renderHost(current.code, current); };
 actions.kick = async (el) => { await db.set(`games/${current.code}/lobby/${el.dataset.pid}`, null); };
 actions.copy = async (el) => {
   try { await navigator.clipboard.writeText(el.dataset.link); el.textContent = "Copied ✓"; } catch { prompt("Copy this link:", el.dataset.link); }
@@ -241,17 +258,23 @@ function renderJoin(code, g) {
     <p class="muted">Wait for the host to start. Your character will appear automatically on this page.</p>
     <div class="card"><h2>Players (${players.length})</h2>${players.map((p) => `<p class="log">${esc(p.name)}</p>`).join("")}</div>`;
 }
-actions.join = async () => {
+actions.join = () => doJoin("nm", "err");
+actions.hostJoin = () => doJoin("hnm", "herr");
+actions.hostLeave = async () => {
+  const code = current.code, pid = getPid(code);
+  if (pid) await db.set(`games/${code}/lobby/${pid}`, null);
+};
+async function doJoin(nmId, errId) {
   const code = current.code;
-  const name = document.getElementById("nm").value.trim();
-  const err = document.getElementById("err");
+  const name = document.getElementById(nmId).value.trim();
+  const err = document.getElementById(errId);
   if (!name) { err.textContent = "Enter your name."; return; }
   const taken = Object.values(current.lobby || {}).some((p) => p.name.toLowerCase() === name.toLowerCase());
   if (taken) { err.textContent = "That name is taken, pick another."; return; }
   const pid = "p" + newKey();
   pidStore().setItem(`mafia-pid-${code}`, pid);
   await db.set(`games/${code}/lobby/${pid}`, { name, t: Date.now() });
-};
+}
 
 // ---------------- Player ----------------
 function renderPlayer(code, slug, g) {
@@ -261,6 +284,11 @@ function renderPlayer(code, slug, g) {
     app.innerHTML = `${banner()}<h1>Link not valid</h1><p class="muted">This player doesn't exist in game ${esc(code)}.</p><a href="#/join/${esc(code)}">Join page</a>`;
     return;
   }
+  app.innerHTML = `${banner()}${playerCards(code, slug, g)}${logHtml(g)}`;
+}
+
+// Role header, night/day controls and private results for one player (used by the player page and a playing host)
+function playerCards(code, slug, g) {
   const me = g.seats[slug];
   const role = ROLES[me.role];
   const rk = roundKey(g.round);
@@ -293,16 +321,17 @@ function renderPlayer(code, slug, g) {
     body = choose("pickVote", `☀️ Day ${g.round}: vote someone out`, myVote, others.filter((s) => s !== slug));
   }
 
-  app.innerHTML = `
-    ${banner()}
+  return `
     <div class="role">${role.emoji}<h1>${role.label}</h1><p class="muted">${esc(me.name)} · Game ${esc(code)}</p></div>
     ${teammates.length ? `<div class="card"><h2>Your Mafia team</h2>${teammates.map((s) => `<p>${esc(nameOf(g.seats, s))}</p>`).join("")}</div>` : ""}
     ${body}
-    ${lastPriv.length ? `<div class="card"><h2>Your private results</h2>${lastPriv.map((t) => `<p class="log">${esc(t)}</p>`).join("")}</div>` : ""}
-    ${logHtml(g)}`;
+    ${lastPriv.length ? `<div class="card"><h2>Your private results</h2>${lastPriv.map((t) => `<p class="log">${esc(t)}</p>`).join("")}</div>` : ""}`;
 }
 
-const slugNow = () => location.hash.split("/")[3];
+const slugNow = () => {
+  const [, kind, , slug] = location.hash.slice(1).split("/");
+  return kind === "play" ? slug : getPid(current.code);
+};
 actions.pickAction = async (el) => {
   await db.set(`games/${current.code}/actions/${roundKey(current.round)}/${slugNow()}`, el.dataset.target);
 };
