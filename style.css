@@ -32,3 +32,4 @@ input[type=text] { width: 100%; background: #12141c; color: var(--text); border:
 .targets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .target.picked { background: var(--ok); border-color: var(--ok); font-weight: 600; }
 .log { margin: 6px 0; padding: 8px 10px; background: #12141c; border-radius: 8px; font-size: .92rem; }
+.chat { max-height: 180px; overflow-y: auto; margin-bottom: 8px; }

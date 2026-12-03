@@ -24,6 +24,9 @@ const winText = (w) => (w === "town" ? "Town wins!" : w === "mafia" ? "Mafia win
 async function init() {
   db = await makeDb();
   window.addEventListener("hashchange", route);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.id === "chatin") actions.sendChat();
+  });
   document.addEventListener("click", (e) => {
     const el = e.target.closest("[data-act]");
     if (el && actions[el.dataset.act]) actions[el.dataset.act](el);
@@ -44,7 +47,11 @@ function watch(code, render) {
   unsub = db.subscribe(`games/${code.toUpperCase()}`, (g) => {
     current = g;
     const a = document.activeElement;
-    if (a && a.tagName === "INPUT" && a.type === "text") return; // don't steal focus while typing
+    if (a && a.tagName === "INPUT" && a.type === "text") {
+      // don't steal focus while typing, but keep the Mafia chat live
+      if (a.id === "chatin" && g) { const el = document.getElementById("chatlog"); if (el) el.innerHTML = chatLogHtml(g); }
+      return;
+    }
     render(g);
   });
 }
@@ -201,7 +208,7 @@ actions.start = async () => {
   const g = current;
   const players = lobbyPlayers(g);
   if (players.length !== totalRoles(g.counts) || players.length < 3) return;
-  await db.update(`games/${g.code}`, { seats: assignRoles(g.counts, players), phase: "night", round: 1, actions: null, votes: null, private: null, log: null, hostLog: null, winner: null });
+  await db.update(`games/${g.code}`, { seats: assignRoles(g.counts, players), phase: "night", round: 1, chat: null, actions: null, votes: null, private: null, log: null, hostLog: null, winner: null });
 };
 actions.resolve = async () => {
   const g = current;
@@ -321,13 +328,33 @@ function playerCards(code, slug, g) {
     body = choose("pickVote", `☀️ Day ${g.round}: vote someone out`, myVote, others.filter((s) => s !== slug));
   }
 
+  const chatCard = me.role === "mafia" && me.alive && g.phase === "night"
+    ? `<div class="card"><h2>🔪 Secret Mafia chat</h2>
+        <div id="chatlog" class="chat">${chatLogHtml(g)}</div>
+        <input id="chatin" type="text" placeholder="Message your Mafia team…" maxlength="140" />
+        <button data-act="sendChat">Send</button></div>`
+    : "";
   return `
     <div class="role">${role.emoji}<h1>${role.label}</h1><p class="muted">${esc(me.name)} · Game ${esc(code)}</p></div>
     ${teammates.length ? `<div class="card"><h2>Your Mafia team</h2>${teammates.map((s) => `<p>${esc(nameOf(g.seats, s))}</p>`).join("")}</div>` : ""}
+    ${chatCard}
     ${body}
     ${lastPriv.length ? `<div class="card"><h2>Your private results</h2>${lastPriv.map((t) => `<p class="log">${esc(t)}</p>`).join("")}</div>` : ""}`;
 }
 
+function chatLogHtml(g) {
+  const msgs = Object.entries((g.chat && g.chat[roundKey(g.round)]) || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  if (!msgs.length) return `<p class="muted">No messages yet. Only your Mafia team can see this.</p>`;
+  return msgs.map(([, m]) => `<p class="log"><b>${esc(g.seats[m.from] ? g.seats[m.from].name : "?")}:</b> ${esc(m.text)}</p>`).join("");
+}
+actions.sendChat = async () => {
+  const input = document.getElementById("chatin");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  const g = current, pid = slugNow();
+  await db.set(`games/${g.code}/chat/${roundKey(g.round)}/${String(Date.now()).padStart(14, "0")}${pid}`, { from: pid, text });
+};
 const slugNow = () => {
   const [, kind, , slug] = location.hash.slice(1).split("/");
   return kind === "play" ? slug : getPid(current.code);
