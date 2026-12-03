@@ -1,5 +1,5 @@
 import { makeDb } from "./db.js";
-import { ROLES, ROLE_ORDER, newCode, newKey, buildSeats, roundKey, aliveSlugs, nameOf, resolveNight, tallyDay } from "./logic.js";
+import { ROLES, ROLE_ORDER, newCode, newKey, totalRoles, assignRoles, roundKey, aliveSlugs, nameOf, resolveNight, tallyDay } from "./logic.js";
 
 const app = document.getElementById("app");
 let db, unsub = null, current = null, actions = {};
@@ -8,12 +8,17 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const base = () => location.origin + location.pathname;
 const sortedLog = (log) => Object.entries(log || {}).sort((a, b) => a[0].localeCompare(b[0])).map(([, v]) => v);
 const hostKeyStore = (code) => localStorage.getItem(`mafia-host-${code}`);
+// In local test mode every tab shares localStorage, so keep the player id per tab instead.
+const pidStore = () => (db.mode === "local" ? sessionStorage : localStorage);
+const getPid = (code) => pidStore().getItem(`mafia-pid-${code}`);
+const defaultCounts = { mafia: 2, maniac: 0, doctor: 1, detective: 1, policeman: 0, mistress: 0, citizen: 3 };
 
 function banner() {
   return db.mode === "local"
     ? `<div class="notice">Local test mode: data stays in this browser. Add your Firebase config in <code>firebase-config.js</code> to play across phones.</div>`
     : "";
 }
+const winText = (w) => (w === "town" ? "Town wins!" : w === "mafia" ? "Mafia wins!" : "Maniac wins!");
 
 // ---------------- Routing ----------------
 async function init() {
@@ -30,6 +35,7 @@ function route() {
   if (unsub) { unsub(); unsub = null; }
   const [, kind, code, slug] = location.hash.slice(1).split("/");
   if (kind === "host" && code) return watch(code, (g) => renderHost(code, g));
+  if (kind === "join" && code) return watch(code, (g) => renderJoin(code, g));
   if (kind === "play" && code && slug) return watch(code, (g) => renderPlayer(code, slug, g));
   renderHome();
 }
@@ -43,39 +49,19 @@ function watch(code, render) {
   });
 }
 
-// ---------------- Home / create ----------------
-const defaults = { mafia: 2, maniac: 0, doctor: 1, detective: 1, policeman: 0, mistress: 0, citizen: 3 };
-let counts = { ...defaults };
-
+// ---------------- Home ----------------
 function renderHome() {
-  const total = Object.values(counts).reduce((a, b) => a + b, 0);
   app.innerHTML = `
     ${banner()}
     <h1>🎭 Mafia</h1>
-    <p class="muted">Create a game. Every character gets their own private link. When the night ends, the host syncs everything and the results appear.</p>
-    <div class="card">
-      <h2>Characters</h2>
-      ${ROLE_ORDER.map((r) => `
-        <div class="row">
-          <span>${ROLES[r].emoji} ${ROLES[r].label}</span>
-          <span class="stepper">
-            <button data-act="dec" data-role="${r}">−</button>
-            <b>${counts[r]}</b>
-            <button data-act="inc" data-role="${r}">+</button>
-          </span>
-        </div>`).join("")}
-      <div class="row total"><span>Total players</span><b>${total}</b></div>
-      <button class="primary" data-act="create" ${total < 3 ? "disabled" : ""}>Create game</button>
-    </div>
+    <p class="muted">Create a game and share ONE join link. Everyone enters their name in the lobby. When you start the night, each player is randomly given a character and is sent to their own private page.</p>
+    <div class="card"><button class="primary" data-act="create">Create game</button></div>
     <div class="card">
       <h2>Host rejoin</h2>
       <input id="rejoin" type="text" placeholder="Game code, e.g. ABCD" maxlength="4" />
       <button data-act="rejoin">Open host page</button>
     </div>`;
 }
-
-actions.inc = (el) => { counts[el.dataset.role]++; renderHome(); };
-actions.dec = (el) => { counts[el.dataset.role] = Math.max(0, counts[el.dataset.role] - 1); renderHome(); };
 actions.rejoin = () => {
   const c = document.getElementById("rejoin").value.trim().toUpperCase();
   if (c) location.hash = `#/host/${c}`;
@@ -83,20 +69,20 @@ actions.rejoin = () => {
 actions.create = async () => {
   const code = newCode();
   const hostKey = newKey();
-  await db.set(`games/${code}`, {
-    code, hostKey, phase: "lobby", round: 0, seats: buildSeats(counts), createdAt: Date.now()
-  });
+  await db.set(`games/${code}`, { code, hostKey, phase: "lobby", round: 0, counts: { ...defaultCounts }, createdAt: Date.now() });
   localStorage.setItem(`mafia-host-${code}`, hostKey);
   location.hash = `#/host/${code}`;
 };
 
-// ---------------- Host ----------------
+// ---------------- Shared ----------------
 function logHtml(g) {
   const items = sortedLog(g.log);
   if (!items.length) return "";
   return `<div class="card"><h2>Game log</h2>${items.map((l) => `<p class="log">${esc(l.text)}</p>`).join("")}</div>`;
 }
+const lobbyPlayers = (g) => Object.entries(g.lobby || {}).sort((a, b) => a[1].t - b[1].t).map(([pid, v]) => ({ pid, name: v.name }));
 
+// ---------------- Host ----------------
 function renderHost(code, g) {
   code = code.toUpperCase();
   if (!g) { app.innerHTML = `${banner()}<h1>Game not found</h1><p class="muted">No game with code ${esc(code)}.</p><a href="#/">Home</a>`; return; }
@@ -104,7 +90,9 @@ function renderHost(code, g) {
     app.innerHTML = `${banner()}<h1>Host only</h1><p class="muted">This browser isn't the host of game ${esc(code)}.</p><a href="#/">Home</a>`;
     return;
   }
-  const seats = g.seats;
+  if (g.phase === "lobby") return renderHostLobby(code, g);
+
+  const seats = g.seats || {};
   const rk = roundKey(g.round);
   const acts = (g.actions && g.actions[rk]) || {};
   const votes = (g.votes && g.votes[rk]) || {};
@@ -114,19 +102,15 @@ function renderHost(code, g) {
   const voted = alive.filter((s) => votes[s]).length;
 
   let controls = "";
-  if (g.phase === "lobby") {
-    controls = `<button class="primary" data-act="startNight">Start Night 1</button>`;
-  } else if (g.phase === "night") {
+  if (g.phase === "night") {
     controls = `<p class="muted">Night ${g.round}: ${submitted}/${actors.length} actions submitted</p>
       <button class="primary" data-act="resolve">🔄 Sync all &amp; show results</button>`;
   } else if (g.phase === "day") {
     controls = `<p class="muted">Day ${g.round}: ${voted}/${alive.length} votes cast</p>
       <button class="primary" data-act="tally">Tally votes &amp; start next night</button>`;
   } else {
-    controls = `<h2>🏆 ${g.winner === "town" ? "Town wins!" : g.winner === "mafia" ? "Mafia wins!" : "Maniac wins!"}</h2>
-      <button data-act="restart">Play again (same links)</button>`;
+    controls = `<h2>🏆 ${winText(g.winner)}</h2><button data-act="restart">Play again (back to lobby)</button>`;
   }
-
   const hostLog = Object.entries(g.hostLog || {}).sort((a, b) => a[0].localeCompare(b[0]));
 
   app.innerHTML = `
@@ -134,16 +118,14 @@ function renderHost(code, g) {
     <h1>Host · <span class="code">${esc(code)}</span></h1>
     <div class="card">${controls}</div>
     <div class="card">
-      <h2>Characters &amp; links</h2>
+      <h2>Players</h2>
       ${Object.keys(seats).map((s) => {
         const st = seats[s];
         const link = `${base()}#/play/${code}/${s}`;
         const done = g.phase === "night" && ROLES[st.role].action && acts[s];
         return `<div class="seat ${st.alive ? "" : "dead"}">
           <div><b>${ROLES[st.role].emoji} ${esc(nameOf(seats, s))}</b> <span class="muted">${ROLES[st.role].label}${st.alive ? "" : " · dead"}${done ? " · ✅ done" : ""}</span></div>
-          <div class="muted small">${esc(link)}</div>
-          <div class="btns"><button data-act="copy" data-link="${esc(link)}">Copy link</button>
-          <button data-act="share" data-link="${esc(link)}" data-title="${esc(ROLES[st.role].label)}">Share</button></div>
+          <div class="btns"><button data-act="copy" data-link="${esc(link)}">Copy their link</button></div>
         </div>`;
       }).join("")}
     </div>
@@ -151,15 +133,58 @@ function renderHost(code, g) {
     ${logHtml(g)}`;
 }
 
+function renderHostLobby(code, g) {
+  const counts = g.counts || defaultCounts;
+  const total = totalRoles(counts);
+  const players = lobbyPlayers(g);
+  const joinLink = `${base()}#/join/${code}`;
+  const match = players.length === total && total >= 3;
+  app.innerHTML = `
+    ${banner()}
+    <h1>Lobby · <span class="code">${esc(code)}</span></h1>
+    <div class="card">
+      <h2>Share this one link with everyone</h2>
+      <div class="muted small">${esc(joinLink)}</div>
+      <div class="btns">
+        <button data-act="copy" data-link="${esc(joinLink)}">Copy link</button>
+        <button data-act="share" data-link="${esc(joinLink)}" data-title="Join the Mafia game">Share</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Joined (${players.length})</h2>
+      ${players.length ? players.map((p) => `<div class="row"><span>${esc(p.name)}</span><button data-act="kick" data-pid="${p.pid}">Remove</button></div>`).join("") : `<p class="muted">Waiting for players…</p>`}
+    </div>
+    <div class="card">
+      <h2>Characters (${total})</h2>
+      ${ROLE_ORDER.map((r) => `
+        <div class="row"><span>${ROLES[r].emoji} ${ROLES[r].label}</span>
+        <span class="stepper"><button data-act="dec" data-role="${r}">−</button><b>${counts[r] || 0}</b><button data-act="inc" data-role="${r}">+</button></span></div>`).join("")}
+      <p class="muted">${match ? "Players and characters match. Ready!" : `Need exactly ${total} players (have ${players.length}). Change the characters or wait for more players.`}</p>
+      <button class="primary" data-act="start" ${match ? "" : "disabled"}>🌙 Start Night 1 (random characters)</button>
+    </div>`;
+}
+
+actions.inc = async (el) => {
+  const r = el.dataset.role;
+  await db.set(`games/${current.code}/counts/${r}`, ((current.counts || {})[r] || 0) + 1);
+};
+actions.dec = async (el) => {
+  const r = el.dataset.role;
+  await db.set(`games/${current.code}/counts/${r}`, Math.max(0, ((current.counts || {})[r] || 0) - 1));
+};
+actions.kick = async (el) => { await db.set(`games/${current.code}/lobby/${el.dataset.pid}`, null); };
 actions.copy = async (el) => {
   try { await navigator.clipboard.writeText(el.dataset.link); el.textContent = "Copied ✓"; } catch { prompt("Copy this link:", el.dataset.link); }
 };
 actions.share = async (el) => {
-  if (navigator.share) { try { await navigator.share({ title: `Mafia: ${el.dataset.title}`, url: el.dataset.link }); } catch {} }
+  if (navigator.share) { try { await navigator.share({ title: el.dataset.title, url: el.dataset.link }); } catch {} }
   else actions.copy(el);
 };
-actions.startNight = async () => {
-  await db.update(`games/${current.code}`, { phase: "night", round: 1 });
+actions.start = async () => {
+  const g = current;
+  const players = lobbyPlayers(g);
+  if (players.length !== totalRoles(g.counts) || players.length < 3) return;
+  await db.update(`games/${g.code}`, { seats: assignRoles(g.counts, players), phase: "night", round: 1, actions: null, votes: null, private: null, log: null, hostLog: null, winner: null });
 };
 actions.resolve = async () => {
   const g = current;
@@ -184,16 +209,56 @@ actions.tally = async () => {
 };
 actions.restart = async () => {
   const g = current;
-  const seats = {};
-  Object.entries(g.seats).forEach(([s, v]) => (seats[s] = { role: v.role, name: v.name || "", alive: true }));
-  await db.set(`games/${g.code}`, { code: g.code, hostKey: g.hostKey, phase: "lobby", round: 0, seats, createdAt: Date.now() });
+  await db.set(`games/${g.code}`, { code: g.code, hostKey: g.hostKey, phase: "lobby", round: 0, counts: g.counts, lobby: g.lobby || null, createdAt: Date.now() });
+};
+
+// ---------------- Join (lobby for players) ----------------
+function renderJoin(code, g) {
+  code = code.toUpperCase();
+  if (!g) { app.innerHTML = `${banner()}<h1>Game not found</h1><p class="muted">No game with code ${esc(code)}.</p>`; return; }
+  const pid = getPid(code);
+  // game started and I have a seat -> go to my page
+  if (pid && g.seats && g.seats[pid] && g.phase !== "lobby") { location.hash = `#/play/${code}/${pid}`; return; }
+  const inLobby = pid && g.lobby && g.lobby[pid];
+
+  if (g.phase !== "lobby" && !inLobby) {
+    app.innerHTML = `${banner()}<h1>Game already started</h1><p class="muted">Ask the host to start a new game.</p>`;
+    return;
+  }
+  if (!inLobby) {
+    app.innerHTML = `${banner()}
+      <h1>🎭 Join game <span class="code">${esc(code)}</span></h1>
+      <div class="card">
+        <input id="nm" type="text" placeholder="Your name" maxlength="20" />
+        <p id="err" class="muted"></p>
+        <button class="primary" data-act="join">Join</button>
+      </div>`;
+    return;
+  }
+  const players = lobbyPlayers(g);
+  app.innerHTML = `${banner()}
+    <h1>🎭 You're in, ${esc(g.lobby[pid].name)}!</h1>
+    <p class="muted">Wait for the host to start. Your character will appear automatically on this page.</p>
+    <div class="card"><h2>Players (${players.length})</h2>${players.map((p) => `<p class="log">${esc(p.name)}</p>`).join("")}</div>`;
+}
+actions.join = async () => {
+  const code = current.code;
+  const name = document.getElementById("nm").value.trim();
+  const err = document.getElementById("err");
+  if (!name) { err.textContent = "Enter your name."; return; }
+  const taken = Object.values(current.lobby || {}).some((p) => p.name.toLowerCase() === name.toLowerCase());
+  if (taken) { err.textContent = "That name is taken, pick another."; return; }
+  const pid = "p" + newKey();
+  pidStore().setItem(`mafia-pid-${code}`, pid);
+  await db.set(`games/${code}/lobby/${pid}`, { name, t: Date.now() });
 };
 
 // ---------------- Player ----------------
 function renderPlayer(code, slug, g) {
   code = code.toUpperCase();
+  if (g && g.phase === "lobby") { location.hash = `#/join/${code}`; return; }
   if (!g || !g.seats || !g.seats[slug]) {
-    app.innerHTML = `${banner()}<h1>Link not valid</h1><p class="muted">This character doesn't exist in game ${esc(code)}.</p>`;
+    app.innerHTML = `${banner()}<h1>Link not valid</h1><p class="muted">This player doesn't exist in game ${esc(code)}.</p><a href="#/join/${esc(code)}">Join page</a>`;
     return;
   }
   const me = g.seats[slug];
@@ -203,22 +268,22 @@ function renderPlayer(code, slug, g) {
   const myVote = g.votes?.[rk]?.[slug];
   const others = aliveSlugs(g.seats);
   const teammates = me.role === "mafia" ? Object.keys(g.seats).filter((s) => s !== slug && g.seats[s].role === "mafia") : [];
-  // private results from the latest finished night
   const lastPriv = Object.keys(g.private || {}).sort().map((k) => g.private[k][slug]).filter(Boolean);
 
-  const choose = (act, prompt, current, list) => `
+  const choose = (act, prompt, cur, list) => `
     <div class="card"><h2>${esc(prompt)}</h2>
       <div class="targets">${list.map((s) => `
-        <button class="target ${current === s ? "picked" : ""}" data-act="${act}" data-target="${s}">${esc(nameOf(g.seats, s))}</button>`).join("")}
+        <button class="target ${cur === s ? "picked" : ""}" data-act="${act}" data-target="${s}">${esc(nameOf(g.seats, s))}</button>`).join("")}
       </div>
-      ${current ? `<p class="muted">✅ Locked in: ${esc(nameOf(g.seats, current))} (tap another to change)</p>` : ""}
+      ${cur ? `<p class="muted">✅ Locked in: ${esc(nameOf(g.seats, cur))} (tap another to change)</p>` : ""}
     </div>`;
 
   let body = "";
-  if (!me.alive) {
+  if (g.phase === "ended") {
+    body = `<div class="card"><h2>🏆 ${winText(g.winner)}</h2>
+      ${Object.keys(g.seats).map((s) => `<p class="log">${ROLES[g.seats[s].role].emoji} ${esc(nameOf(g.seats, s))}: ${ROLES[g.seats[s].role].label}${g.seats[s].alive ? "" : " 💀"}</p>`).join("")}</div>`;
+  } else if (!me.alive) {
     body = `<div class="card"><h2>💀 You are out</h2><p class="muted">Watch the game and stay quiet!</p></div>`;
-  } else if (g.phase === "lobby") {
-    body = `<div class="card"><p>Waiting for the host to start the game…</p></div>`;
   } else if (g.phase === "night") {
     if (role.action) {
       const list = role.action === "save" ? others : others.filter((s) => s !== slug);
@@ -227,31 +292,17 @@ function renderPlayer(code, slug, g) {
   } else if (g.phase === "day") {
     body = choose("pickVote", `☀️ Day ${g.round}: vote someone out`, myVote, others.filter((s) => s !== slug));
   }
-  if (g.phase === "ended") {
-    body += `<div class="card"><h2>🏆 ${g.winner === "town" ? "Town wins!" : g.winner === "mafia" ? "Mafia wins!" : "Maniac wins!"}</h2>
-      <div>${Object.keys(g.seats).map((s) => `<p class="log">${ROLES[g.seats[s].role].emoji} ${esc(nameOf(g.seats, s))}: ${ROLES[g.seats[s].role].label}${g.seats[s].alive ? "" : " 💀"}</p>`).join("")}</div></div>`;
-  }
 
   app.innerHTML = `
     ${banner()}
-    <div class="role">${role.emoji}<h1>${role.label}</h1><p class="muted">Game ${esc(code)}</p></div>
-    <div class="card">
-      <input id="nm" type="text" placeholder="Your name (optional)" value="${esc(me.name)}" maxlength="20" />
-      <button data-act="saveName">Save name</button>
-    </div>
+    <div class="role">${role.emoji}<h1>${role.label}</h1><p class="muted">${esc(me.name)} · Game ${esc(code)}</p></div>
     ${teammates.length ? `<div class="card"><h2>Your Mafia team</h2>${teammates.map((s) => `<p>${esc(nameOf(g.seats, s))}</p>`).join("")}</div>` : ""}
     ${body}
     ${lastPriv.length ? `<div class="card"><h2>Your private results</h2>${lastPriv.map((t) => `<p class="log">${esc(t)}</p>`).join("")}</div>` : ""}
     ${logHtml(g)}`;
-  app.dataset.slug = slug;
 }
 
 const slugNow = () => location.hash.split("/")[3];
-actions.saveName = async () => {
-  const v = document.getElementById("nm").value.trim();
-  document.activeElement.blur();
-  await db.set(`games/${current.code}/seats/${slugNow()}/name`, v);
-};
 actions.pickAction = async (el) => {
   await db.set(`games/${current.code}/actions/${roundKey(current.round)}/${slugNow()}`, el.dataset.target);
 };

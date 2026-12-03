@@ -17,16 +17,19 @@ export function newKey() {
   return Math.random().toString(36).slice(2, 10);
 }
 
-// counts: { mafia: 2, doctor: 1, ... } -> seats object keyed by slug (mafia-1, mafia-2, doctor)
-export function buildSeats(counts) {
+// counts: { mafia: 2, doctor: 1, ... }, players: [{pid, name}] -> seats keyed by pid with shuffled roles
+export function totalRoles(counts) {
+  return ROLE_ORDER.reduce((a, r) => a + (counts[r] || 0), 0);
+}
+export function assignRoles(counts, players) {
+  const roles = [];
+  ROLE_ORDER.forEach((r) => { for (let i = 0; i < (counts[r] || 0); i++) roles.push(r); });
+  for (let i = roles.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [roles[i], roles[j]] = [roles[j], roles[i]];
+  }
   const seats = {};
-  ROLE_ORDER.forEach((role) => {
-    const n = counts[role] || 0;
-    for (let i = 1; i <= n; i++) {
-      const slug = n === 1 ? role : `${role}-${i}`;
-      seats[slug] = { role, name: "", alive: true };
-    }
-  });
+  players.forEach((p, i) => { seats[p.pid] = { role: roles[i], name: p.name, alive: true }; });
   return seats;
 }
 
@@ -52,7 +55,7 @@ export function checkWinner(seats) {
   return null;
 }
 
-const nameOf = (seats, slug) => seats[slug].name || `${ROLES[seats[slug].role].label}${slug.includes("-") ? " " + slug.split("-")[1] : ""}`;
+const nameOf = (seats, slug) => seats[slug].name || ROLES[seats[slug].role].label;
 export { nameOf };
 
 // Resolves the night. Returns a patch for the game object.
