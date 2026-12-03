@@ -1,7 +1,7 @@
-# Mafia: one link per character
+# Mafia: one lobby link, random private characters
 
-The host creates a game and picks the characters. Every character gets a private link
-(`#/play/CODE/detective`, `#/play/CODE/mafia-1`, ...). At the end of each night the host taps
+Everyone joins the same link on their own phone. When the host starts the night, each player is randomly
+given a character and sent to their own private page. After each night the host taps
 **Sync all & show results** and everything is resolved at once.
 
 ## How a round works
