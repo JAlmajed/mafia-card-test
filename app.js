@@ -49,7 +49,10 @@ function watch(code, render) {
     const a = document.activeElement;
     if (a && a.tagName === "INPUT" && a.type === "text") {
       // don't steal focus while typing, but keep the Mafia chat live
-      if (a.id === "chatin" && g) { const el = document.getElementById("chatlog"); if (el) el.innerHTML = chatLogHtml(g); }
+      if (a.id === "chatin" && g) {
+        const el = document.getElementById("chatlog"); if (el) el.innerHTML = chatLogHtml(g);
+        const pk = document.getElementById("teampicks"); if (pk && g.seats) pk.innerHTML = teamPicksHtml(g, slugNow());
+      }
       return;
     }
     render(g);
@@ -122,12 +125,15 @@ function renderHost(code, g) {
   const hostPid = getPid(code);
   const playing = !!(hostPid && seats[hostPid]);
   const reveal = !playing || showSpoilers; // a playing host doesn't see other roles unless they ask
+  const mafiaTargets = [...new Set(alive.filter((s) => seats[s].role === "mafia").map((s) => acts[s]).filter(Boolean))];
+  const warn = reveal && g.phase === "night" && mafiaTargets.length > 1
+    ? `<p class="muted">⚠️ The Mafia picked different targets (a tie uses the first pick).</p>` : "";
 
   app.innerHTML = `
     ${banner()}
     <h1>Host · <span class="code">${esc(code)}</span></h1>
     ${playing ? playerCards(code, hostPid, g) : ""}
-    <div class="card">${controls}</div>
+    <div class="card">${controls}${warn}</div>
     ${playing ? `<div class="card"><button data-act="spoilers">${showSpoilers ? "Hide" : "Show"} host details (spoilers!)</button></div>` : ""}
     <div class="card">
       <h2>Players</h2>
@@ -330,6 +336,7 @@ function playerCards(code, slug, g) {
 
   const chatCard = me.role === "mafia" && me.alive && g.phase === "night"
     ? `<div class="card"><h2>🔪 Secret Mafia chat</h2>
+        <div id="teampicks">${teamPicksHtml(g, slug)}</div>
         <div id="chatlog" class="chat">${chatLogHtml(g)}</div>
         <input id="chatin" type="text" placeholder="Message your Mafia team…" maxlength="140" />
         <button data-act="sendChat">Send</button></div>`
@@ -342,6 +349,14 @@ function playerCards(code, slug, g) {
     ${lastPriv.length ? `<div class="card"><h2>Your private results</h2>${lastPriv.map((t) => `<p class="log">${esc(t)}</p>`).join("")}</div>` : ""}`;
 }
 
+function teamPicksHtml(g, slug) {
+  const acts = (g.actions && g.actions[roundKey(g.round)]) || {};
+  const team = Object.keys(g.seats).filter((s) => g.seats[s].role === "mafia" && g.seats[s].alive);
+  return `<p class="muted">Tonight's picks:</p>` + team.map((s) => {
+    const t = acts[s];
+    return `<p class="log">${esc(nameOf(g.seats, s))}${s === slug ? " (you)" : ""} → ${t && g.seats[t] ? `<b>${esc(nameOf(g.seats, t))}</b>` : "not chosen yet"}</p>`;
+  }).join("");
+}
 function chatLogHtml(g) {
   const msgs = Object.entries((g.chat && g.chat[roundKey(g.round)]) || {}).sort((a, b) => a[0].localeCompare(b[0]));
   if (!msgs.length) return `<p class="muted">No messages yet. Only your Mafia team can see this.</p>`;
